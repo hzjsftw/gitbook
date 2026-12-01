@@ -15,6 +15,7 @@
 * [参考demo](gong-neng-zong-lan/can-kao-demo.md)
 * [原生微信小程序 SDK 客户对接指南](gong-neng-zong-lan/yuan-sheng-wei-xin-xiao-cheng-xu-sdk-ke-hu-dui-jie-zhi-nan.md)
 * [Uni-app SDK 客户对接指南](gong-neng-zong-lan/uniapp-sdk-ke-hu-dui-jie-zhi-nan.md)
+* [鸿蒙原生 SDK 客户对接指南](gong-neng-zong-lan/hong-meng-yuan-sheng-sdk-ke-hu-dui-jie-zhi-nan.md)
 
 ## 智能戒指SDK使用
 

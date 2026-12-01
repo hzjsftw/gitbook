@@ -15,6 +15,7 @@
 * [参考demo](gong-neng-zong-lan/can-kao-demo.md)
 * [原生微信小程序 SDK 客户对接指南](gong-neng-zong-lan/wechat-miniprogram-sdk.md)
 * [Uni-app SDK 客户对接指南](gong-neng-zong-lan/uniapp-sdk.md)
+* [鸿蒙原生 SDK 客户对接指南](gong-neng-zong-lan/harmonyos-sdk.md)
 
 ## 智能戒指SDK使用
 
