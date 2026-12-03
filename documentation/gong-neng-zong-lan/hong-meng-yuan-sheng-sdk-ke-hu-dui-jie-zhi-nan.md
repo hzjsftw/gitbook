@@ -5,7 +5,7 @@ icon: calculator
 
 # 鸿蒙原生 SDK 客户对接指南
 
-本文面向鸿蒙应用研发人员，说明 BCL 戒指 HAR 的工程集成、蓝牙连接、主动测量、历史与 GoMore、云服务和固件升级接入。适用于 HarmonyOS 原生 ArkTS Stage 工程。文档核对日期为 2026-12-02。
+本文面向鸿蒙应用研发人员，说明 BCL 戒指 HAR 的工程集成、蓝牙连接、主动测量、历史与 GoMore、云服务和固件升级接入。适用于 HarmonyOS 原生 ArkTS Stage 工程。文档核对日期为 2026-12-03。
 
 ## 1. 交付内容与支持边界
 
@@ -155,6 +155,8 @@ export class RingSession {
     this.close();
     const options = new HarmonyConnectOptions();
     options.timeoutMs = 30000;
+    // 普通指令应答等待与蓝牙建连准备分别配置，跟随 Demo 使用 8 秒。
+    options.commandTimeoutMs = 8000;
     options.preferredMtu = 247;
     options.onLog = this.onLog;
     const connection = new HarmonyRingConnection(device.deviceId, options);
@@ -206,6 +208,7 @@ export class RingSession {
 | `systemConnected` | 当前扫描开始时系统连接列表中存在此设备，仍需建立 SDK 会话 |
 | `advertisementHex` | 原始广播 Hex，供联调解析与身份排查 |
 | `HarmonyConnectOptions.timeoutMs` | 连接、MTU、服务发现和通知准备总超时，默认 30000 毫秒 |
+| `commandTimeoutMs` | 普通业务指令应答等待，省略时为 5000 毫秒，Demo 为 8000 毫秒 |
 | `preferredMtu` | 默认请求 247，支持 23～517，0 表示跳过主动协商 |
 | `connection.currentMtu` | 当前连接实际 ATT MTU，初始 23，收到系统事件后更新 |
 | `connection.readRssi()` | 就绪后异步获取 GATT RSSI，业务空闲时采样 |
@@ -302,6 +305,38 @@ Demo 将历史、复合与睡眠任务写入应用 `filesDir` 下的 NDJSON 归�
 
 个人信息可选字段为 `maxHeartRate`、`normalHeartRate`、`maxOxygenUptake`。睡眠读取可能返回无数据，真实总览与分期需要支持固件、算法授权和有效睡眠数据。App 连接 / 刷新及睡眠任务的中途结束可由应用关闭会话处理。
 
+### 4.4 固件异常日志
+
+先从 App 复合应答读取 `deviceInfo.features.abnormalLogSupported`。值为 `true` 表示固件报告支持，`false` 表示不支持，旧固件省略字段时为未知。原始能力值保留在 `abnormalLogSupportedStatus`。已确认支持后调用 `readAbnormalLog()`，等待收齐分包并通过 UTF-8 校验，返回完整 `FirmwareAbnormalLog`。
+
+```typescript
+import { RingSDK, FirmwareAbnormalLog } from '@bcl/ring-harmonyos';
+
+/** 通过 App 刷新查询能力，再读取固件异常日志。 */
+export async function readFirmwareLog(sdk: RingSDK): Promise<FirmwareAbnormalLog> {
+  const refreshed = await sdk.appEventRefresh({
+    request: { timezone: 8, filterTimestamp: 0 }
+  });
+  const supported = refreshed.deviceInfo?.features.abnormalLogSupported;
+  if (supported !== true) {
+    throw new Error(supported === false ? '设备不支持固件异常日志' : '设备未返回日志能力');
+  }
+  return await sdk.readAbnormalLog();
+}
+```
+
+该示例的 App 刷新沿用校时和同步未上传历史的行为，业务应处理这次刷新返回的历史数据。若已有当前设备可信的能力快照，可检查快照后直接读取。
+
+| 返回字段 | 含义 |
+| --- | --- |
+| `totalPacketCount` / `receivedPacketCount` | 固件总包数 / 本次收到的独立分包数 |
+| `timestamp` / `date` | 原始 Unix 秒级时间戳 / 对应 `Date` |
+| `logContent` | 收齐后按包序聚合并严格解码的完整 UTF-8 正文 |
+
+SDK 发送空请求 `0x36/0x25`，兼容从 0 或 1 起始的连续包序，暂存乱序分包，相同重复包幂等处理。元数据不一致、重复包内容冲突、正文编码错误、超时或断连会使读取失败。同一 SDK 实例内重复读取会报告任务正在进行。读取有效新分包会续期应答等待，相同重复包不会延长等待。
+
+读取指令保留设备异常日志。导出结果可作为第 5.4 节诊断 ZIP 的第三个参数。
+
 ## 5. 云端 SDK 集成
 
 ### 5.1 原生网络与 Token
@@ -345,6 +380,86 @@ Token 在应用沙箱 Preferences 中按区域与基础地址隔离保存，切�
 | 文件上传 | UTF-8 multipart，字段名 `file`，Demo 选择文件读取上限 16 MiB |
 
 当前鸿蒙原生网络 `onLog` 回调传出原始 URL、Header 与文本内容，其中可能包含 Token、Key、签名参数和健康数据。接入客户统一日志前先完成脱敏，开发导出的原始诊断文件按授权范围保存和传递。蓝牙原始 Hex 同样可能包含 PKey、MCU 标识或个人参数，日志策略需覆盖这些字段。
+
+### 5.3 初始化统一日志与历史查询
+
+扫描、GATT、普通协议与 HTTP 诊断统一进入 `harmonyLogger`。在应用级初始化一次配置，页面订阅实时记录并在销毁时调用返回的取消函数。日志记录包含毫秒时间戳、等级、模块和消息。
+
+```typescript
+import { common } from '@kit.AbilityKit';
+import {
+  HarmonyLogLevel, HarmonyLogOptions, HarmonyLogEntry, harmonyLogger
+} from '@bcl/ring-harmonyos';
+
+/** 配置应用级输出，并为当前页面返回独立的取消订阅入口。 */
+export function initializeRingLogs(context: common.UIAbilityContext,
+  onEntry: (entry: HarmonyLogEntry) => void): () => void {
+  const options = new HarmonyLogOptions();
+  options.consoleLevel = HarmonyLogLevel.Info;
+  options.filesDir = context.filesDir;
+  options.fileLevel = HarmonyLogLevel.Debug;
+  harmonyLogger.configure(options);
+  return harmonyLogger.subscribe(onEntry);
+}
+```
+
+默认可订阅实时记录。省略 `consoleLevel` 关闭 SDK 控制台输出，省略 `filesDir` 关闭文件输出。等级支持 `Debug`、`Info`、`Warning`、`Error`，控制台和文件分别按最小等级过滤。Demo 默认两端都记录 Debug 及以上，客户按联调需求配置。
+
+文件追加到 `filesDir/BCLRingLog/yyyy-MM-dd.log`，日期使用设备本地时区。首次写入和日期切换时清理超出 7 个的日期文件。同日重启继续追加。写入采用串行异步批处理，后台或读取前可 `await harmonyLogger.flush()` 等待队列提交。
+
+```typescript
+import { HarmonyLogPage, harmonyLogger } from '@bcl/ring-harmonyos';
+
+/** 读取最新日期的最后一页，交给页面显示。 */
+export async function readLatestLogPage(): Promise<HarmonyLogPage | undefined> {
+  const days = await harmonyLogger.listLogDays();
+  if (days.length === 0) return undefined;
+  return await harmonyLogger.readLogPage(days[0]);
+}
+```
+
+`listLogDays()` 按日期从新到旧返回。调用 `readLogPage(day, previousEnd)` 读取更早一页，`previousEnd` 来自上一页结果，为 0 时已到文件开头。每页最多 128 KiB，分页处理 UTF-8 字符边界。Demo 的“清空”清理浮窗实时列表，历史文件继续按保留规则管理。
+
+普通回包日志在同一条多行记录中展示实际命令、子命令、帧序号、完整 Hex 和 SDK 解析值，解析失败附原因。已有扫描、连接及网络 `onLog` 文本回调继续可用。客户同时接入旧回调和实时订阅时，应避免在同一列表重复展示。
+
+SDK 日志输出保留原始参数、完整 Hex 以及 HTTP 凭证字段。启用 SDK 控制台和文件输出会记录这些原始内容；客户自行输出或传递日志时按授权范围进行脱敏。`subscribe` 处理后的显示内容不会改写 SDK 已保存的原始日志文件。
+
+### 5.4 导出诊断 ZIP
+
+`harmonyLogger.createDiagnosticZip(cacheDir, archivePaths, firmwareLog)` 先提交待写日志，再将当前保留日志与调用方提供的归档快照打包。`archivePaths` 使用应用内已存在的历史、网络及 OTA 诊断文件路径，可参考 Demo 的 `DataArchive.listPaths(filesDir)`。
+
+| ZIP 目录 | 内容 |
+| --- | --- |
+| `BCLRingLog/` | 当前保留的日期日志 |
+| `Diagnostics/` | 调用方传入的任务诊断归档，有文件时加入 |
+| `FirmwareAbnormalLog/` | 显式传入的完整固件异常日志，文件名为 `abnormal_log_<timestamp>.log` |
+
+下面示例由客户页面提供系统保存器回调，该回调接收建议文件名并返回授权保存 URI，用户取消时返回空字符串。
+
+```typescript
+import { common } from '@kit.AbilityKit';
+import { FirmwareAbnormalLog, harmonyLogger } from '@bcl/ring-harmonyos';
+
+/** 打包后由系统保存器选择位置，所有结束路径都清理本次缓存。 */
+export async function exportRingDiagnostics(context: common.UIAbilityContext,
+  archivePaths: string[],
+  chooseSaveUri: (fileName: string) => Promise<string>,
+  firmwareLog?: FirmwareAbnormalLog): Promise<void> {
+  const bundle = await harmonyLogger.createDiagnosticZip(
+    context.cacheDir, archivePaths, firmwareLog);
+  try {
+    const uri = await chooseSaveUri(bundle.name);
+    if (uri.length === 0) return;
+    await bundle.saveTo(uri);
+  } finally {
+    await bundle.dispose();
+  }
+}
+```
+
+`saveTo(uri)` 写入系统保存器授权的位置，`dispose()` 释放本轮临时 ZIP 与打包副本，原始运行日志和归档文件继续保留。所有来源均为空时，打包会报告暂无可导出的日志。先完成打包再打开保存器，可使本轮快照在选择器触发后台处理后继续保存。
+
+Demo 提供“导出本地 ZIP”和“导出含固件日志 ZIP”。后者先执行 App 刷新，包含校时与未上传历史同步，检查支持位后才读取异常日志。未连接、能力未知 / 不支持或读取失败时，页面显示原因并继续打包本地日志。只读固件异常日志的协议调用本身保留设备日志。
 
 ## 6. 设备绑定、历史上传与查询示例
 
@@ -485,6 +600,9 @@ Boot 专用连接通过升级方法访问通道。当前支持标准 Secure DFU 
 | 无法解析 `@bcl/ring-harmonyos` | 检查 HAR 是否存在、依赖相对路径和 DevEco 同步结果，确认使用同版本交付文件 |
 | 扫描失败或无结果 | 检查蓝牙授权、系统开关和其他扫描任务。可用 `scanner.start(false, 8000)` 采集定制广播 |
 | 连接卡在 MTU | 检查 GATT / MTU 日志，普通业务可用新连接及 `preferredMtu = 0` 重试 |
+| 普通业务等待应答超时 | 检查 `commandTimeoutMs` 与设备回包，Demo 使用 8000 毫秒；连接准备超时由 `timeoutMs` 管理 |
+| 固件异常日志读取失败 | 检查支持位、连接与分包解析原因，Demo 可继续导出本地诊断 |
+| 历史日志或 ZIP 为空 | 检查是否配置 `filesDir`、是否已有日志或归档，文件读取前等待 `flush()` |
 | 业务通道未就绪 | 等待 `connect()` 成功，核对实际 GATT，确认设备处于应用态 |
 | 广播 MAC 与系统 ID 不同 | 用本次扫描的 `deviceId` 连接，用真实 `macAddress` 处理设备身份 |
 | 充电时电量无有效百分比 | 按 `isLevelValid`、`isCharging`、`isFull` 展示状态 |
