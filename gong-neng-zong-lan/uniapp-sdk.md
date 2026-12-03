@@ -5,7 +5,7 @@ icon: layers
 
 # Uni-app SDK 客户对接指南
 
-本文面向客户研发人员，说明 BCL 戒指 TypeScript SDK 的集成、蓝牙调用、历史数据和云服务接入。本文“原生小程序”特指微信原生 JavaScript 小程序；支付宝、抖音等平台不在本次交付范围。文档核对日期为 2026-11-17。
+本文面向客户研发人员，说明 BCL 戒指 TypeScript SDK 的集成、蓝牙调用、历史数据和云服务接入。本文“原生小程序”特指微信原生 JavaScript 小程序；支付宝、抖音等平台不在本次交付范围。文档核对日期为 2026-12-03。
 
 ## 1. 交付内容与支持边界
 
@@ -73,6 +73,8 @@ export async function connectRing(device) {
     command: {
       // 长测量按业务设置足够的响应等待时间，单位毫秒。
       timeoutMs: 60000,
+      // 在原始 Hex 之外记录同帧解析值与错误。
+      debugDecodedResponses: true,
       debug: (event) => {
         // 保留发送参数和原始 Hex，但须写入受控诊断通道。
         // 客户可在此调用自己的诊断模块，勿直接公开输出健康数据。
@@ -190,6 +192,9 @@ const oxygen = await sdk.startBloodOxygen({
 
 `renderHeartRate`、`renderBloodOxygen` 是业务页面提供的显示函数。用户停止操作应由另一个事件调用 `sdk.stopHeartRate()` 或 `sdk.stopBloodOxygen()`，并处理正在等待的测量 Promise 的拒绝。错误对象的 `status` 可用于区分未佩戴、忙碌、充电、超时、已停止等状态；并非所有设备都返回所有扩展字段。
 
+
+心率结果帧 `31/00` 中温度后的扩展字节不再被解析为采集进度。进度通过 `31/FF` 事件及 `onProgress` 提供；`HeartRateResultEvent.progress` 仅保留为可选兼容属性。SDK 收到成功终态后保留固定 1000 毫秒尾包窗口，继续接收本次结果、波形和 RR 回调，随后用最新有效结果完成 Promise。若已有有效结果，返回值归一为 `status: completed`、`isTerminal: true`、`isSuccess: true`；未收到有效结果时返回终态事件。页面等待 Promise 结束后再释放测量状态，停止和断连仍按失败路径处理。
+
 ### 4.2 历史同步与数据单位
 
 ```js
@@ -222,7 +227,7 @@ renderHistory(history.records);
 
 ### 4.3 复合连接与刷新何时完成
 
-本节的双顺序行为需要包含响应顺序修复的 SDK。源码已覆盖此修复，交付前请按第 2 节重新生成对应的 `bcl-ring-sdk.js`，并使用新文件验证。较早的 SDK 文件可能在先收到历史终态时一直等待，最后报告超时。
+当前源码和随 Demo 提供的 SDK bundle 已包含复合回包顺序兼容。交付时使用同版本 bundle，后续更新共享源码后按第 2 节重新生成。
 
 `appEventConnect()` 和 `appEventRefresh()` 成功时都需要设备信息和历史同步终态。两部分可按任意顺序到达。历史状态 `no_data` 表示设备没有可同步的记录，设备信息可能随后才到。请在 Promise 成功返回后更新整体完成状态。`result.finalEvent` 仍是历史终态事件，`result.records` 保存本次历史记录。设备负响应或历史失败会拒绝 Promise，缺少任一成功条件仍可能超时。
 
@@ -234,6 +239,72 @@ const result = await sdk.appEventRefresh({
 // 此时设备信息和历史同步结果均已收到。
 const { deviceInfo, records } = result;
 ```
+
+### 4.4 SN 与算法参数
+
+| 功能 | 调用 | 返回与边界 |
+| --- | --- | --- |
+| SN 写入 | `sdk.setSNCode(snCode)`，`F2/45` | `{ status, isSuccess }`，状态 1 成功；原始 UTF-8 正文上限 240 字节 |
+| SN 读取 | `sdk.getSNCode()`，`F2/46` | `{ snCode }`，去掉首尾填充，保留内部合法空格；空值、内部控制字符或非法 UTF-8 抛出解析错误 |
+| 算法写入 | `sdk.setAlgorithmParameterConfig(config)`，`37/30` | `{ statusRawValue, isSuccess }`，状态 0 成功 |
+| 算法读取 | `sdk.getAlgorithmParameterConfig()`，`37/3C` | `{ config }`，校验四字节字段和范围 |
+
+| `AlgorithmParameterConfig` 字段 | 范围与单位 |
+| --- | --- |
+| `longSleepStartHour` | 0～23，设备保存的长睡开始小时 |
+| `longSleepEndHour` | 0～23，设备保存的长睡结束小时 |
+| `stepCountInitialThresholdSeconds` | 2～20 秒 |
+| `ppgPeriodicMeasurementDurationSeconds` | 20～240 秒 |
+
+四项均使用整数，长睡时段允许跨午夜或开始、结束小时相同。修改前读取原值，用户确认后写入并读回核对。SN 和算法设置使用各自的 `isSuccess`，两条指令的成功状态数字不同。
+
+以下片段位于业务异步函数内，`sdk` 来自当前连接，`newSN` 由用户确认后传入。
+
+```js
+// SN 和算法写入成功码不同，统一按各自 isSuccess 判断。
+const snResult = await sdk.setSNCode(newSN);
+if (!snResult.isSuccess) throw new Error('设备未确认 SN 写入');
+const configured = await sdk.setAlgorithmParameterConfig({
+  longSleepStartHour: 22,
+  longSleepEndHour: 8,
+  stepCountInitialThresholdSeconds: 5,
+  ppgPeriodicMeasurementDurationSeconds: 30,
+});
+if (!configured.isSuccess) throw new Error('设备未确认算法配置');
+const current = await sdk.getAlgorithmParameterConfig();
+// current.config 交给页面与用户确认值比较。
+```
+
+### 4.5 GoMore 一键授权
+
+`checkAndAuthorizeGoMore(companyKey, options)` 由共享 `RingSDK` 编排设备和服务端操作。调用前准备当前环境的 BCL Token、公司 Key 和当前戒指真实广播 MAC。`options.network` 传入共享网络 SDK，协议 MCU ID 由设备响应的 `mcuIdHexString` 获取。
+
+以下片段位于业务异步函数内，`networkSDK` 来自第 5 节，`companyKey` 为当前环境公司 Key。
+
+```js
+const auth = await sdk.checkAndAuthorizeGoMore(companyKey, {
+  network: networkSDK,
+  macAddress: selectedDevice.macAddress,
+  onProgress: (step) => console.info('GoMore 授权步骤', step),
+});
+// 页面只展示 auth.isAuthorized 和 auth.isNewlyAuthorized。
+```
+
+步骤依次为 `queryingDeviceAuthStatus`、`queryingServerPKeyStatus`，服务端未登记时继续 `requestingPKey`、`sendingPKeyToDevice`、`savingAuthInfo`，最后 `completed`。已有服务端 PKey 记录时按现有原生规则直接返回 `isAuthorized: true`、`isNewlyAuthorized: false`。该分支沿用登记状态，不再次下发设备密钥。
+
+新申请的 PKey 下发后需确认返回 MCU 与当前设备一致且设备已授权，再保存服务端记录。设备确认后若保存失败，可在同一连接、同一公司 Key 下重试，复用待保存结果。重新连接后需重新核对设备和服务端状态。同一会话中的重复一键授权会报错，业务在授权期间锁定换设备及其他冲突操作。
+
+返回 `GoMoreAuthResult` 包含 `isAuthorized`、`isNewlyAuthorized`、`mcuId`、`macAddress` 和 `pKey`。公司 Key、PKey 与 MCU 标识按客户凭证及隐私策略处理，页面和普通日志只展示步骤及授权状态。独立申请、查询、保存方法见第 6.3 节。
+
+Uni-app Demo 首页“设备配置与 GoMore 授权”分组提供上述操作，网络操作在当前表单输入国内服务 Token。微信小程序运行端已接入示例，App 端仍需按其运行环境验收。
+
+### 4.6 固件异常日志与回包诊断
+
+复合应答新增 `deviceInfo.features.abnormalLogSupported` 和原始值 `abnormalLogSupportedStatus`。`true` 表示固件报告支持，旧固件缺省时能力未知。已确认支持后调用 `sdk.readAbnormalLog()`，SDK 发送空请求 `36/25`，收齐分包并严格按 UTF-8 解码后返回 `totalPacketCount`、`receivedPacketCount`、原始秒级 `timestamp`、`date` 与完整 `logContent`。
+
+分包兼容 0 或 1 起始的连续序号，乱序暂存、相同重复包幂等处理。元数据或重复内容冲突、非法编码、超时、断连时读取失败。相同重复包不延长应答等待。同一 SDK 实例的并发读取被拒绝。正文保存和导出由小程序 / Uni-app 的文件与页面层接入；鸿蒙的统一日志与 ZIP 为鸿蒙平台入口。
+
+连接参数的 `command` 可设置 `debugDecodedResponses: true`，让 `debug` 通知事件增加 `cmd`、`subcmd`、`frameId`、`response` 或 `decodeError`。默认关闭解析诊断，已有 `hex` 字段和回调继续可用。未知自检状态位会保留在 `errorCode`，`hasError` 为 true 时结合 `description` 处理，即使 `faults` 为空也应展示异常。
 
 ## 5. 云端 SDK 集成
 
@@ -461,7 +532,7 @@ function parseTemperatureRawValues(data) {
 | 最新记录 | `loadUserLatestHistory()` | 最新历史对象或 `null` |
 | 保存主动测量 | `insertActiveMeasureData({ mac, testType: '心率', value: '72' })` | 测量成功后由业务主动调用；不会自动上传 |
 | 查询主动测量 | `queryActiveMeasureData()` | 记录数组 |
-| GoMore 睡眠上传 | `uploadGoMoreSleepData(models)` | 蓝牙 `readGoMoreSleepData()` 返回的 `models`；需实际算法支持 |
+| GoMore 睡眠上传 | `uploadGoMoreSleepData(models)` | 先将 BLE 事件 `sleepType` 映射为云端 `type`，保留 `resType`，移除事件 `type` 等解析字段 |
 | GoMore 查询 | `getGoMoreSleepData({ startTime, endTime })` | 睡眠对象或 `null` |
 | 周/月睡眠 | `getSleepDataByWeekOrMonth(['2026-11-01'])` / `getGoMoreSleepDataBatch(dates)` | 日期 `yyyy-MM-dd` |
 | 运动汇总 | `getSportData({ startTime, endTime })` | 对象或 `null` |
@@ -477,6 +548,22 @@ function parseTemperatureRawValues(data) {
 小程序运行时可能没有 `CompressionStream`，波形算法需要构造时注入 `compressWaveData(text)`，返回 gzip 后的 base64；不支持时抛出 `unsupported_compressor`。不要以普通 base64 替代 gzip。固件下载器和压缩器属于平台集成职责，不会因为导入 SDK 自动就绪。
 
 云端服务业务说明继续参阅[获取 Token](../sheng-ji-fu-wu/huo-qu-token.md)、[睡眠服务](../sheng-ji-fu-wu/shui-mian-fu-wu.md)、[固件列表](../sheng-ji-fu-wu/huo-qu-gu-jian-lie-biao.md)；其中 Swift/Java 方法签名不适用于本 TypeScript SDK，客户端调用以本文为准。
+
+### 6.3 GoMore PKey 服务端接口与网络兼容
+
+以下方法由 `networkSDK` 调用，可复用现有 Token、区域和请求适配。
+
+| 方法 | HTTP 路径 | 返回 |
+| --- | --- | --- |
+| `requestGomorePKey(deviceId, apiKey)` | GET `/app/requestGomorePKey`，Query 传 MCU ID 与公司 Key | PKey 字符串或 `null` |
+| `getGomorePKeyStatus(deviceId)` | GET `/app/getPKeyByDeviceId/{deviceId}` | 已登记 PKey 或 `null` |
+| `saveGomorePKey(companyApiKey, deviceId, mac, pkey)` | POST `/app/saveGomorePKey`，JSON 传四项参数 | 成功为 `void` |
+
+国内路径自动加 `/api`。这里的 `deviceId` 是协议 MCU ID，`mac` 是真实戒指 MAC。业务状态 601 转为 `BCLNetworkError` 的 `quota_exceeded`，处理申请配额问题；401 使用 `token_error` 处理登录态失效。空 Key、空 MCU ID 等参数在发送前校验。
+
+共享网络注入类型为 `BCLFetch`、`BCLFetchRequest`、`BCLFetchResponse`，请求适配需原样传递字符串或 `ArrayBuffer`，响应仅需 `ok`、`status` 与异步 `json()`。文件参数支持 `ArrayBuffer`、视图和提供 `arrayBuffer()` 的 Blob 兼容对象。JSON 解析失败为 `decoding_error`，顶层非对象响应为 `invalid_response`。
+
+`loadUserLatestHistory()` 仅按当前 Token 查询，无需 MAC 或时间范围。无有效记录时返回 `null`，存在记录时将缺失或为 null 的 `stepCountingType` 归一为 0，保留其他字段和原始单位。
 
 ## 7. 固件升级接入
 
@@ -523,4 +610,5 @@ function parseTemperatureRawValues(data) {
 | `invalid_parameters` / `invalid_response` / `decoding_error` | 检查参数和单位、服务响应字段与代理返回内容 |
 | 请求 / 下载在正式版失败 | 核对 HTTPS、request/downloadFile 合法域名及重定向，不能依赖开发工具跳过校验 |
 | `unsupported_compressor` / 未配置下载器 | 注入适配当前运行端的 gzip+base64 压缩器 / 固件下载器 |
+| `quota_exceeded` / 业务 601 | GoMore PKey 申请配额超限，核对公司授权与配额后再操作 |
 | OTA 不能开始 | 检查固件、真实 MTU、设备身份和其他任务是否结束；查看控制器具体阻止原因 |

@@ -23,7 +23,7 @@ icon: calculator
 
 客户工程依赖交付的 HAR。该包按本地依赖集成，版本和配套 Demo 由对接人员随交付提供。SDK 核心负责协议封包、响应匹配、命令队列与解析，应用负责页面、权限、生命周期、数据保存和业务操作顺序。
 
-当前鸿蒙 Demo 已覆盖设备管理、体温 / 心率 / 血氧、计步、历史同步、App 复合指令、GoMore 和 35 项网络方法。HID、ECG、语音、文件系统等能力的交付范围需逐项确认。
+当前鸿蒙 Demo 已覆盖设备管理、体温 / 心率 / 血氧、计步、历史同步、App 复合指令、GoMore 和 38 项网络方法。HID、ECG、语音、文件系统等能力的交付范围需逐项确认。
 
 ## 2. 集成与工程配置
 
@@ -270,6 +270,9 @@ export async function measureHeartRate(sdk: RingSDK,
 
 停止心率调用 `stopHeartRate()`，停止血氧调用 `stopBloodOxygen()`，同时处理原测量 Promise 的拒绝。体温使用 `measureTemperature()`，当前业务通过关闭连接结束未完成的体温任务。Demo 为测量设置 90 秒应用层总时限，客户可按产品需求管理总时限与后台取消。
 
+
+心率结果帧 `31/00` 中温度后的扩展字节不再被解析为采集进度。进度通过 `31/FF` 事件及 `onProgress` 提供；`HeartRateResultEvent.progress` 仅保留为可选兼容属性。SDK 收到成功终态后保留固定 1000 毫秒尾包窗口，继续接收本次结果、波形和 RR 回调，随后用最新有效结果完成 Promise。若已有有效结果，返回值归一为 `status: completed`、`isTerminal: true`、`isSuccess: true`；未收到有效结果时返回终态事件。页面等待 Promise 结束后再释放测量状态，停止和断连仍按失败路径处理。
+
 ### 4.2 历史同步与复合指令
 
 ```typescript
@@ -336,6 +339,60 @@ export async function readFirmwareLog(sdk: RingSDK): Promise<FirmwareAbnormalLog
 SDK 发送空请求 `0x36/0x25`，兼容从 0 或 1 起始的连续包序，暂存乱序分包，相同重复包幂等处理。元数据不一致、重复包内容冲突、正文编码错误、超时或断连会使读取失败。同一 SDK 实例内重复读取会报告任务正在进行。读取有效新分包会续期应答等待，相同重复包不会延长等待。
 
 读取指令保留设备异常日志。导出结果可作为第 5.4 节诊断 ZIP 的第三个参数。
+
+### 4.5 SN 与算法参数
+
+| 功能 | 调用 | 返回与边界 |
+| --- | --- | --- |
+| SN 写入 | `sdk.setSNCode(snCode)`，`F2/45` | `{ status, isSuccess }`，状态 1 成功；原始 UTF-8 正文上限 240 字节 |
+| SN 读取 | `sdk.getSNCode()`，`F2/46` | `{ snCode }`，去掉首尾填充，保留内部合法空格；空值、内部控制字符或非法 UTF-8 抛出解析错误 |
+| 算法写入 | `sdk.setAlgorithmParameterConfig(config)`，`37/30` | `{ statusRawValue, isSuccess }`，状态 0 成功 |
+| 算法读取 | `sdk.getAlgorithmParameterConfig()`，`37/3C` | `{ config }`，校验四字节字段和范围 |
+
+| `AlgorithmParameterConfig` 字段 | 范围与单位 |
+| --- | --- |
+| `longSleepStartHour` | 0～23，设备保存的长睡开始小时 |
+| `longSleepEndHour` | 0～23，设备保存的长睡结束小时 |
+| `stepCountInitialThresholdSeconds` | 2～20 秒 |
+| `ppgPeriodicMeasurementDurationSeconds` | 20～240 秒 |
+
+四项均使用整数，长睡时段允许跨午夜或开始、结束小时相同。修改前读取原值，用户确认后写入并读回核对。SN 和算法设置使用各自的 `isSuccess`，两条指令的成功状态数字不同。
+
+```typescript
+import { RingSDK, AlgorithmParameterConfig } from '@bcl/ring-harmonyos';
+
+/** 用户确认写入值后执行，检查各自状态并读回算法配置。 */
+export async function configureRing(sdk: RingSDK, snCode: string,
+  config: AlgorithmParameterConfig): Promise<AlgorithmParameterConfig> {
+  const snResult = await sdk.setSNCode(snCode);
+  if (!snResult.isSuccess) throw new Error('设备未确认 SN 写入');
+  const configured = await sdk.setAlgorithmParameterConfig(config);
+  if (!configured.isSuccess) throw new Error('设备未确认算法配置');
+  return (await sdk.getAlgorithmParameterConfig()).config;
+}
+```
+
+### 4.6 GoMore 一键授权
+
+`checkAndAuthorizeGoMore(companyKey, options)` 由共享 `RingSDK` 编排设备和服务端操作。调用前准备当前环境的 BCL Token、公司 Key 和当前戒指真实广播 MAC。`options.network` 传入共享网络 SDK，协议 MCU ID 由设备响应的 `mcuIdHexString` 获取。
+
+```typescript
+import { RingSDK, BCLRingNetworkSDK, GoMoreAuthResult } from '@bcl/ring-harmonyos';
+
+/** network 来自 HarmonyNetworkClient.sdk，复用该服务的持久 Token。 */
+export async function authorizeGoMore(sdk: RingSDK, network: BCLRingNetworkSDK,
+  companyKey: string, macAddress: string): Promise<GoMoreAuthResult> {
+  return await sdk.checkAndAuthorizeGoMore(companyKey, { network, macAddress });
+}
+```
+
+步骤依次为 `queryingDeviceAuthStatus`、`queryingServerPKeyStatus`，服务端未登记时继续 `requestingPKey`、`sendingPKeyToDevice`、`savingAuthInfo`，最后 `completed`。已有服务端 PKey 记录时按现有原生规则直接返回 `isAuthorized: true`、`isNewlyAuthorized: false`。该分支沿用登记状态，不再次下发设备密钥。
+
+新申请的 PKey 下发后需确认返回 MCU 与当前设备一致且设备已授权，再保存服务端记录。设备确认后若保存失败，可在同一连接、同一公司 Key 下重试，复用待保存结果。重新连接后需重新核对设备和服务端状态。同一会话中的重复一键授权会报错，业务在授权期间锁定换设备及其他冲突操作。
+
+返回 `GoMoreAuthResult` 包含 `isAuthorized`、`isNewlyAuthorized`、`mcuId`、`macAddress` 和 `pKey`。公司 Key、PKey 与 MCU 标识按客户凭证及隐私策略处理，页面和普通日志只展示步骤及授权状态。独立申请、查询、保存方法见第 6.3 节。
+
+鸿蒙 Demo 在“系统设置”提供 SN 和算法参数操作，“GoMore”提供 BLE 与一键授权，“网络接口 → GoMore”提供三条独立服务方法。新增操作复用网络页当前服务及登录态。
 
 ## 5. 云端 SDK 集成
 
@@ -531,6 +588,22 @@ GoMore 蓝牙事件的 `type` 为 `overview` / `stages`，云端模型中的 `ty
 
 固件分类由设备系列确定，从列表中由用户明确选择适配条目。下载使用 `fileUrl`，文件路径字段按服务端含义展示。云端业务规则可结合[获取 Token](../sheng-ji-fu-wu/huo-qu-token.md)、[睡眠服务](../sheng-ji-fu-wu/shui-mian-fu-wu.md)和[固件列表](../sheng-ji-fu-wu/huo-qu-gu-jian-lie-biao.md)对照。
 
+### 6.3 GoMore PKey 服务端接口与网络兼容
+
+以下方法由 `network.sdk` 调用，可复用现有 Token、区域和请求适配。
+
+| 方法 | HTTP 路径 | 返回 |
+| --- | --- | --- |
+| `requestGomorePKey(deviceId, apiKey)` | GET `/app/requestGomorePKey`，Query 传 MCU ID 与公司 Key | PKey 字符串或 `null` |
+| `getGomorePKeyStatus(deviceId)` | GET `/app/getPKeyByDeviceId/{deviceId}` | 已登记 PKey 或 `null` |
+| `saveGomorePKey(companyApiKey, deviceId, mac, pkey)` | POST `/app/saveGomorePKey`，JSON 传四项参数 | 成功为 `void` |
+
+国内路径自动加 `/api`。这里的 `deviceId` 是协议 MCU ID，`mac` 是真实戒指 MAC。业务状态 601 转为 `BCLNetworkError` 的 `quota_exceeded`，处理申请配额问题；401 使用 `token_error` 处理登录态失效。空 Key、空 MCU ID 等参数在发送前校验。
+
+共享网络注入类型为 `BCLFetch`、`BCLFetchRequest`、`BCLFetchResponse`，请求适配需原样传递字符串或 `ArrayBuffer`，响应仅需 `ok`、`status` 与异步 `json()`。文件参数支持 `ArrayBuffer`、视图和提供 `arrayBuffer()` 的 Blob 兼容对象。JSON 解析失败为 `decoding_error`，顶层非对象响应为 `invalid_response`。
+
+`loadUserLatestHistory()` 仅按当前 Token 查询，无需 MAC 或时间范围。无有效记录时返回 `null`，存在记录时将缺失或为 null 的 `stepCountingType` 归一为 0，保留其他字段和原始单位。
+
 ## 7. 固件升级接入
 
 鸿蒙升级入口位于 `HarmonyRingConnection`，由平台层准备专用 GATT、通知和写入类型，再调用共享升级执行器。应用控制升级期间的设备独占、文件选择、确认、前后台取消及重连。
@@ -601,6 +674,7 @@ Boot 专用连接通过升级方法访问通道。当前支持标准 Secure DFU 
 | 扫描失败或无结果 | 检查蓝牙授权、系统开关和其他扫描任务。可用 `scanner.start(false, 8000)` 采集定制广播 |
 | 连接卡在 MTU | 检查 GATT / MTU 日志，普通业务可用新连接及 `preferredMtu = 0` 重试 |
 | 普通业务等待应答超时 | 检查 `commandTimeoutMs` 与设备回包，Demo 使用 8000 毫秒；连接准备超时由 `timeoutMs` 管理 |
+| `quota_exceeded` / 业务 601 | GoMore PKey 申请配额超限，核对公司授权与配额后再操作 |
 | 固件异常日志读取失败 | 检查支持位、连接与分包解析原因，Demo 可继续导出本地诊断 |
 | 历史日志或 ZIP 为空 | 检查是否配置 `filesDir`、是否已有日志或归档，文件读取前等待 `flush()` |
 | 业务通道未就绪 | 等待 `connect()` 成功，核对实际 GATT，确认设备处于应用态 |
