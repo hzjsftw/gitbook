@@ -1,5 +1,5 @@
 ---
-description: 使用蓝牙指令，应该是顺序调用，每个指令应该间隔300ms左右，因为硬件特性，不支持同时调用多个指令，容易解析错误
+description: 使用蓝牙指令，应该是顺序调用，每个指令应该间隔200ms左右，因为硬件特性，不支持同时调用多个指令，容易解析错误
 icon: exclamation
 ---
 
@@ -24,4 +24,3 @@ icon: exclamation
 {% content-ref url="interactive-blocks.md" %}
 [interactive-blocks.md](interactive-blocks.md)
 {% endcontent-ref %}
-
