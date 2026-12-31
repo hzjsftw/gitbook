@@ -204,7 +204,7 @@ public class HistoryDataBean{
      */
     private int sleepType;
     /**
-     * 测量标志(>=100是未佩戴)
+     * 测量标志，56x戒指，7.3.7.0之前100是未佩戴。之后0-100是心率置信度200是未佩戴
      */
     private int measurementMarker;
     /**
